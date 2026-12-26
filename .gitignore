@@ -1,0 +1,11 @@
+*.zip
+*.nc
+*grib2
+*.grib
+*.idx
+venv/
+.env
+cropped/
+icon_work/
+gem_work/
+arpege_work/
