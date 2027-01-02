@@ -1,0 +1,143 @@
+name: Download and preprocess ADS/CAMS
+
+on:
+  schedule:
+    - cron: '0 0 * * *'   # 12Z cycle: previous-day 12:00, north edge 50
+    - cron: '0 18 * * *'  # 00Z cycle: same-day 00:00, north edge 60
+  workflow_dispatch:
+    inputs:
+      cycle:
+        description: 'ADS cycle to run'
+        required: false
+        default: '12'
+        type: choice
+        options:
+          - '00'
+          - '12'
+
+permissions:
+  contents: write   # needed to push the generated data back to the repo
+
+concurrency:
+  # one run at a time for this model repo
+  group: ads-run
+  cancel-in-progress: false
+
+jobs:
+  run-notebook:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Cache Python packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Create virtual environment
+        run: |
+          python -m venv venv
+          source venv/bin/activate
+          pip install --upgrade pip
+          pip install jupyter nbconvert
+          pip install -r requirements.txt  # Install your dependencies
+
+      - name: Resolve ADS cycle
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_CYCLE: ${{ inputs.cycle }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            case "$EVENT_SCHEDULE" in
+              "0 0 * * *")  ADS_CYCLE=12 ;;
+              "0 18 * * *") ADS_CYCLE=00 ;;
+              *) echo "::error::unknown schedule '$EVENT_SCHEDULE'"; exit 1 ;;
+            esac
+          else
+            ADS_CYCLE="${INPUT_CYCLE:-12}"
+          fi
+          case "$ADS_CYCLE" in
+            00|12) ;;
+            *) echo "::error::unknown cycle '$ADS_CYCLE'"; exit 1 ;;
+          esac
+          echo "ADS_CYCLE=$ADS_CYCLE" >> "$GITHUB_ENV"
+          echo "Running ADS cycle $ADS_CYCLE"
+
+      - name: pull repo
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.name "subhrajitjubu"
+          git config --global user.email "66462700+subhrajitjubu@users.noreply.github.com"
+          git fetch origin main
+          git reset --hard FETCH_HEAD
+
+      - name: Run Jupyter Notebook
+        env:
+          CDSAPI_KEY: ${{ secrets.CDSAPI_KEY }}
+        run: |
+          source venv/bin/activate
+          find srcc -type f \( -name '*.mbin' -o \( -name '*.json' ! -name 'IND.json' \) \) -exec rm {} +
+          ipython -c "%run srcc/plott.ipynb"
+
+      - name: Commit and push changes
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.name "subhrajitjubu"
+          git config --global user.email "66462700+subhrajitjubu@users.noreply.github.com"
+
+          # take the current remote tip, then wipe srcc again so only this run's data stays
+          git fetch origin main
+          git reset --hard FETCH_HEAD
+          find srcc -type f \( -name '*.mbin' -o \( -name '*.json' ! -name 'IND.json' \) \) -delete
+
+          # legacy JSON is no longer committed; only .mbin (plus IND.json) remain
+          shopt -s nullglob
+          for f in *.mbin; do mv -f "$f" srcc/; done
+          rm -f *_part*.json *_manifest.json
+
+          n=$(find srcc -type f -name '*.mbin' | wc -l)
+          if [ "$n" -eq 0 ]; then
+            echo "no .mbin was produced - failing instead of committing nothing"
+            exit 1
+          fi
+
+          git add -A srcc/
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          # Single-commit history: the data folder is replaced each run, so a
+          # fresh root commit keeps .git small and fast to clone/serve.
+          MSG="Update ECMWF ADS data (${ADS_CYCLE})"
+          BASE=$(git rev-parse HEAD)
+          attempt=1
+          while :; do
+            TREE=$(git write-tree)
+            NEW=$(git commit-tree "$TREE" -m "$MSG")
+            git update-ref refs/heads/main "$NEW"
+            if git push origin main --force-with-lease=main:"$BASE"; then
+              break
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              echo "push failed after retries"
+              exit 1
+            fi
+            echo "push rejected - retrying on top of origin/main"
+            git fetch origin main
+            BASE=$(git rev-parse FETCH_HEAD)
+            git read-tree "$BASE"
+            git add -A srcc/
+            attempt=$((attempt + 1))
+          done
